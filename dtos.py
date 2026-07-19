@@ -1,6 +1,6 @@
 """ Options:
-Date: 2025-09-11 01:12:44
-Version: 8.81
+Date: 2026-07-17 14:54:15
+Version: 10.09
 Tip: To override a DTO option, remove "#" prefix before updating
 BaseUrl: https://amd.raptor-elver.ts.net
 
@@ -24,12 +24,14 @@ from typing import *
 from dataclasses import dataclass, field
 from dataclasses_json import dataclass_json, LetterCase, Undefined, config
 from enum import Enum, IntEnum
+Object = TypeVar('Object')
 
 
 class AssetType(str, Enum):
     IMAGE = 'Image'
     VIDEO = 'Video'
     AUDIO = 'Audio'
+    SPEECH = 'Speech'
     ANIMATION = 'Animation'
     TEXT = 'Text'
     BINARY = 'Binary'

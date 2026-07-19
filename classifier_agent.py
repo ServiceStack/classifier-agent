@@ -36,7 +36,10 @@ class AudioBehavior(int, Enum):
     INLINE = 0
     HTTP = 1
     UV = 2
-AUDIO_BEHAVIOR = AudioBehavior.INLINE
+# INLINE runs mediapipe in-process, but mediapipe 0.10.21 is built for numpy 1.x and
+# crashes (segfault / "malloc(): unaligned tcache chunk detected") against ComfyUI's
+# numpy 2.x. UV runs audio_classifier.py in its own numpy<2 env via `uv run`.
+AUDIO_BEHAVIOR = AudioBehavior.UV
 
 g_client = None
 g_models = None
@@ -118,20 +121,24 @@ def listen_to_messages_poll():
                                 response.raise_for_status()
                                 update.tags = response.json()
                             elif AUDIO_BEHAVIOR == AudioBehavior.UV:
-                                # Need to run in process because of mediapipe outdated dependency on numpy v1
+                                # Run in a separate process because mediapipe 0.10.21 needs numpy<2,
+                                # which is incompatible with ComfyUI's numpy 2.x. audio_classifier.py
+                                # carries PEP 723 inline metadata so `uv run` builds that isolated env.
                                 try:
                                     start_time = time.time()
                                     script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "audio_classifier.py")
-                                    tags_json = subprocess.check_output(['uv', 'run', script_path, url], text=True)
-                                    print(tags_json)
-                                    tags = json.loads(tags_json)
+                                    result = subprocess.run(
+                                        ['uv', 'run', '--no-project', script_path, url],
+                                        capture_output=True, text=True, check=True)
+                                    tags = json.loads(result.stdout)
                                     update.tags = tags
                                     _log(f"Classified {type} Artifact {task.id} with {len(update.tags)} tags in {time.time() - start_time:.2f}s")
                                 except subprocess.CalledProcessError as e:
-                                    _log(f"Error getting audio tags: {e.stderr}")
-                                    print("stdout: {e.stdout}")
+                                    _log_error(f"Error getting audio tags: {task.url}\nstderr: {e.stderr}", e)
+                                    update.error = to_error_status(e, message="Error getting audio tags:")
                                 except Exception as ex:
-                                    _log(f"Error getting audio tags: {ex}")
+                                    _log_error(f"Error getting audio tags: {task.url}", ex)
+                                    update.error = to_error_status(ex, message="Error getting audio tags:")
                             else:
                                 response = requests.get(url, headers=headers_json())
                                 response.raise_for_status()
@@ -155,15 +162,19 @@ def listen_to_messages_poll():
                                         _log(f"Converting audio to wav: {task.url}")
                                         sample_rate, wav_data = convert_to_wav_data(io.BytesIO(response.content), format=format)
                                     except Exception as ex:
+                                        _log_error(f"Error converting audio to wav: {task.url}", ex)
+                                        logging.error(traceback.format_exc())
                                         update.error = to_error_status(ex, message="Error converting audio to wav:")
                                         continue
 
                                     try:
-                                        _log(f"Getting audio tags: {task.url}")
+                                        _log(f"Getting audio tags: {task.url}, wav_data: {len(wav_data)} bytes, sample_rate: {sample_rate}")
                                         tags = get_audio_tags_from_wav(g_audio_model, sample_rate, wav_data, debug=True)  # noqa: F821
                                         update.tags = tags
                                         _log(f"Classified {type} Artifact {task.id} with {len(update.tags)} tags in {time.time() - start_time:.2f}s")
                                     except Exception as ex:
+                                        _log_error(f"Error getting audio tags: {task.url}", ex)
+                                        logging.error(traceback.format_exc())
                                         update.error = to_error_status(ex, message="Error getting audio tags:")
                                 else:
                                     _log("No audio model loaded")

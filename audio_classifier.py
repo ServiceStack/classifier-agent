@@ -1,4 +1,18 @@
 #!/usr/bin/env python
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "numpy<2",
+#     "mediapipe==0.10.21",
+#     "scipy",
+#     "pydub",
+#     "requests",
+# ]
+# ///
+# NOTE: mediapipe 0.10.21 is built against the numpy 1.x C-ABI. Passing a numpy 2.x
+# array into classify() corrupts the heap (segfault / "malloc(): unaligned tcache
+# chunk detected"), so this script MUST run in its own numpy<2 env via `uv run`,
+# separate from ComfyUI's numpy 2.x venv. See AudioBehavior.UV in classifier_agent.py.
 
 import os
 import io
@@ -20,24 +34,26 @@ from scipy.io import wavfile
 from pydub import AudioSegment
 
 def classify_with_timeout(classifier, audio_clip, timeout_seconds=30):
-    """Classify audio with a timeout mechanism using thread-based approach."""
-    def _classify():
-        return classifier.classify(audio_clip)
+    """Classify audio with a timeout, reusing the already-loaded classifier.
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(_classify)
-        try:
-            # Wait for the result with timeout
-            result = future.result(timeout=timeout_seconds)
-            return result
-        except concurrent.futures.TimeoutError:
-            print(f"Warning: Classification timed out after {timeout_seconds}s", flush=True)
-            # Cancel the future (though it may not stop the underlying operation)
-            future.cancel()
-            return None
-        except Exception as e:
-            print(f"Warning: Classification failed: {e}", flush=True)
-            return None
+    Runs classify() in a worker thread so we can enforce a timeout without
+    forking (fork + MediaPipe/TFLite native threads corrupts the child heap,
+    e.g. "malloc(): unaligned tcache chunk detected"). Returns None on timeout
+    or failure so the caller can skip the segment instead of aborting the file.
+    """
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(classifier.classify, audio_clip)
+    try:
+        return future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError:
+        print(f"Warning: Classification timed out after {timeout_seconds}s", flush=True)
+        return None
+    except Exception as e:
+        print(f"Warning: Classification failed: {e}", flush=True)
+        return None
+    finally:
+        # Don't block on a hung classify(); let any stuck worker finish in the background.
+        executor.shutdown(wait=False)
 
 
 def classify_with_process_timeout(classifier, audio_clip, timeout_seconds=30):
@@ -218,7 +234,7 @@ def process_audio_segments(classifier, wav_data, sample_rate, segment_duration_m
         started_at = time.time()
         if debug:
             print("[classifier-agent] Classifying segment...", flush=True)
-        classification_results = classify_with_process_timeout(classifier, audio_clip, timeout_seconds=10)
+        classification_results = classify_with_timeout(classifier, audio_clip, timeout_seconds=10)
 
         if classification_results is None:
             # Skip this segment if classification failed or timed out
@@ -306,7 +322,15 @@ async def main():
         # Wait for both operations to complete
         classifier, (sample_rate, wav_data) = await asyncio.gather(model_future, audio_future)
 
-    tags = get_audio_tags_from_wav(classifier, sample_rate, wav_data, debug=True)
+    # Keep stdout reserved for the JSON result so the parent process (AudioBehavior.UV)
+    # can parse it; send all diagnostic/debug output to stderr instead.
+    real_stdout = sys.stdout
+    try:
+        sys.stdout = sys.stderr
+        tags = get_audio_tags_from_wav(classifier, sample_rate, wav_data, debug=True)
+    finally:
+        sys.stdout = real_stdout
+
     json.dump(tags, sys.stdout, indent=2)
 
 if __name__ == "__main__":
